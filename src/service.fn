@@ -1,0 +1,340 @@
+package sinty.parentald
+
+import dbus
+import std.text
+
+fn busName() String {
+    "dev.sinty.Parental1"
+}
+
+fn objectPath() String {
+    "/dev/sinty/Parental1"
+}
+
+fn introspection() String {
+    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n" +
+        "\t \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">" +
+        "<node name=\"/dev/sinty/Parental1\">" +
+        "<interface name=\"org.freedesktop.DBus.Introspectable\">" +
+        "<method name=\"Introspect\">" +
+        "<arg name=\"out\" type=\"s\" direction=\"out\"></arg></method></interface>" +
+        "<interface name=\"dev.sinty.Parental1\">" +
+        "<method name=\"ClearPolicy\"><arg type=\"s\" direction=\"in\"></arg></method>" +
+        "<method name=\"SetPolicy\"><arg type=\"s\" direction=\"in\"></arg>" +
+        "<arg type=\"s\" direction=\"in\"></arg></method>" +
+        "<signal name=\"Changed\"><arg name=\"user\" type=\"s\"></arg></signal>" +
+        "</interface>" +
+        "<interface name=\"org.freedesktop.DBus.Peer\"><method name=\"Ping\"></method>" +
+        "<method name=\"GetMachineId\">" +
+        "<arg name=\"machine_uuid\" type=\"s\" direction=\"out\"></arg></method>" +
+        "</interface></node>"
+}
+
+// Describes a path above the object by naming the next step down to it.
+fn treeNode(path String) String {
+    if path == "/" return "<node>\n\t<node name=\"dev\"/>\n</node>"
+    if path == "/dev" return "<node>\n\t<node name=\"sinty\"/>\n</node>"
+    if path == "/dev/sinty" return "<node>\n\t<node name=\"Parental1\"/>\n</node>"
+    "<node>\n</node>"
+}
+
+// What a policy method asks for, read from the call arguments.
+struct request {
+    user String
+    data String
+    clears bool
+}
+
+// What the daemon sends back for one call.
+struct answer {
+    reply own dbus.Message
+    // Names the account whose policy changed, or is empty.
+    changed String
+}
+
+fn stringReply(call dbus.Message, value String) own dbus.Message {
+    var reply = dbus.NewReturn(call)
+    const created = dbus.NewEncoder()
+    match created {
+        None: reply
+        Some(encoder): {
+            var body = encoder
+            body.String(value)
+            discard reply.SetArguments("s", $body)
+            reply
+        }
+    }
+}
+
+fn unknown(call dbus.Message) own dbus.Message {
+    dbus.NewFailure(
+        call,
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "Unknown / invalid method '" + call.Member + "'"
+    )
+}
+
+fn invalidArguments(call dbus.Message) own dbus.Message {
+    dbus.NewFailure(
+        call,
+        "org.freedesktop.DBus.Error.InvalidArgs",
+        "Invalid type / number of args"
+    )
+}
+
+fn unknownInterface(call dbus.Message) own dbus.Message {
+    dbus.NewFailure(
+        call,
+        "org.freedesktop.DBus.Error.UnknownInterface",
+        "Object does not implement the interface '" + call.Interface + "'"
+    )
+}
+
+fn peerReply(call dbus.Message, serverID String) Option<own dbus.Message> {
+    if call.Member == "Ping" return .Some(dbus.NewReturn(call))
+    if call.Member == "GetMachineId" return .Some(stringReply(call, serverID))
+    .Some(unknown(call))
+}
+
+fn introspectReply(call dbus.Message) Option<own dbus.Message> {
+    if call.Member != "Introspect" return .Some(unknown(call))
+    if call.Path == objectPath() return .Some(stringReply(call, introspection()))
+    .Some(stringReply(call, treeNode(call.Path)))
+}
+
+// Answers the calls that need neither the caller nor the store.
+fn standardReply(call dbus.Message, serverID String) Option<own dbus.Message> {
+    if call.Interface == "org.freedesktop.DBus.Peer" return peerReply(call, serverID)
+    if call.Interface == "org.freedesktop.DBus.Introspectable" return introspectReply(call)
+    if !call.Interface return memberReply(call, serverID)
+    if call.Path != objectPath() || call.Interface != busName() {
+        return .Some(unknownInterface(call))
+    }
+    if policyMember(call.Member) return .None
+    .Some(unknown(call))
+}
+
+// Resolves a call that names no interface by its member alone.
+fn memberReply(call dbus.Message, serverID String) Option<own dbus.Message> {
+    if call.Member == "Introspect" return introspectReply(call)
+    if call.Member == "Ping" || call.Member == "GetMachineId" {
+        return peerReply(call, serverID)
+    }
+    if call.Path == objectPath() && policyMember(call.Member) return .None
+    .Some(unknown(call))
+}
+
+fn policyMember(member String) bool {
+    member == "SetPolicy" || member == "ClearPolicy"
+}
+
+fn readRequest(call dbus.Message) Option<request> {
+    const clears = call.Member == "ClearPolicy"
+    const expected = "s" if clears else "ss"
+    if call.Signature != expected return .None
+    const arguments = call.Arguments()
+    match arguments {
+        None: .None
+        Some(decoder): {
+            var reader = decoder
+            const user = reader.String()
+            var data = ""
+            if !clears {
+                data = reader.String()
+            }
+            if reader.Failed() return .None
+            .Some(request { user = user data = data clears = clears })
+        }
+    }
+}
+
+fn refusalReply(call dbus.Message, refusal Refusal) own dbus.Message {
+    const reason = describe(refusal)
+    match refusal {
+        Host(detail): dbus.NewFailure(call, busName() + ".Error.Failed", reason)
+        _: dbus.NewFailure(call, busName() + ".Error.Invalid", reason)
+    }
+}
+
+fn change(store Store, wanted request) Result<void, Refusal> {
+    if wanted.clears return store.Clear(wanted.user)
+    store.Set(wanted.user, wanted.data)
+}
+
+// Applies one policy request made by the account with the given uid.
+fn apply(store Store, call dbus.Message, wanted request, uid u32) answer {
+    if !store.MayChange(uid, wanted.user) {
+        return answer {
+            reply = dbus.NewFailure(
+                call,
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "only an administrator other than " + wanted.user +
+                " may change their limits"
+            )
+            changed = ""
+        }
+    }
+    const result = change(store, wanted)
+    match result {
+        Ok: answer { reply = dbus.NewReturn(call) changed = text.Copy(wanted.user) }
+        Err(refusal): answer { reply = refusalReply(call, refusal) changed = "" }
+    }
+}
+
+fn changedSignal(user String) own dbus.Message {
+    var signal = dbus.NewSignal(objectPath(), busName(), "Changed")
+    const created = dbus.NewEncoder()
+    match created {
+        None: signal
+        Some(encoder): {
+            var body = encoder
+            body.String(user)
+            discard signal.SetArguments("s", $body)
+            signal
+        }
+    }
+}
+
+task deliver(
+    $connection own dbus.Connection,
+    $message own dbus.Message
+) Option<own dbus.Connection> {
+    const sending = spawn dbus.Send($connection, $message)
+    const outcome = $sending.wait()
+    const dbus.Outcome { Connection Value } = outcome
+    discard Value
+    Connection
+}
+
+// Answers one policy call: asks the bus who the caller is, then applies it.
+task answerPolicy(
+    $connection own dbus.Connection,
+    $store own Store,
+    $call own dbus.Message
+) served {
+    const wanted = readRequest(call)
+    match wanted {
+        None: {
+            const refusing = spawn deliver($connection, invalidArguments(call))
+            const restored = $refusing.wait()
+            served { connection = restored store = store }
+        }
+        Some(found): {
+            const asking = spawn dbus.ConnectionUser($connection, text.Copy(call.Sender))
+            const outcome = $asking.wait()
+            const dbus.Outcome { Connection Value } = outcome
+            const uid u32 = match Value {
+                Ok(found): found
+                Err(error): 4294967295
+            }
+            const result = apply(store, call, found, uid)
+            const answer { reply changed } = result
+            const finishing = spawn finish($Connection, $reply, $changed, call.NoReply)
+            const restored = $finishing.wait()
+            served { connection = restored store = store }
+        }
+    }
+}
+
+task finish(
+    $connection Option<own dbus.Connection>,
+    $reply own dbus.Message,
+    $changed String,
+    silent bool
+) Option<own dbus.Connection> {
+    match connection {
+        None: .None
+        Some(live): {
+            var current Option<own dbus.Connection> = .Some(live)
+            if changed != "" {
+                const announcing = spawn deliverTo($current, changedSignal(changed))
+                const announced = $announcing.wait()
+                current = announced
+            }
+            if silent return current
+            const replying = spawn deliverTo($current, $reply)
+            const done = $replying.wait()
+            done
+        }
+    }
+}
+
+task deliverTo(
+    $connection Option<own dbus.Connection>,
+    $message own dbus.Message
+) Option<own dbus.Connection> {
+    match connection {
+        None: .None
+        Some(live): {
+            const sending = spawn deliver($live, $message)
+            const restored = $sending.wait()
+            restored
+        }
+    }
+}
+
+// Restores what one served call borrowed.
+struct served {
+    connection Option<own dbus.Connection>
+    store own Store
+}
+
+task answerCall(
+    $connection own dbus.Connection,
+    $store own Store,
+    $call own dbus.Message
+) served {
+    const standard = standardReply(call, connection.ServerID)
+    match standard {
+        Some(reply): {
+            const replying = spawn deliver($connection, $reply)
+            const restored = $replying.wait()
+            served { connection = restored store = store }
+        }
+        None: {
+            const answering = spawn answerPolicy($connection, $store, $call)
+            const done = $answering.wait()
+            done
+        }
+    }
+}
+
+task serveOne($connection own dbus.Connection, $store own Store) served {
+    const receiving = spawn dbus.Receive($connection)
+    const outcome = $receiving.wait()
+    const dbus.Outcome { Connection Value } = outcome
+    const message = Value else {
+        return served { connection = .None store = store }
+    }
+    match Connection {
+        None: served { connection = .None store = store }
+        Some(restored): {
+            if !message.IsCall() {
+                return served { connection = .Some(restored) store = store }
+            }
+            const answering = spawn answerCall($restored, $store, $message)
+            const done = $answering.wait()
+            done
+        }
+    }
+}
+
+// Serves calls until the bus closes the connection.
+task Serve($connection own dbus.Connection, $store own Store) void {
+    var live = connection
+    var policies = store
+    while true {
+        const stepping = spawn serveOne($live, $policies)
+        const done = $stepping.wait()
+        const served { connection as next store as kept } = done
+        policies = kept
+        match next {
+            None: {
+                return
+            }
+            Some(usable): {
+                live = usable
+            }
+        }
+    }
+}

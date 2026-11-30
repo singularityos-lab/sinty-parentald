@@ -1,0 +1,161 @@
+package sinty.parentald
+
+import std.env
+import std.fs
+import std.text
+
+fn scratch() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        None: "/tmp"
+        Some(path): text.Copy(path)
+    }
+}
+
+fn write(path String, content String) void {
+    fs.WriteTextAtomic(path, content, 1048576) else {
+        panic("cannot write the fixture " + path)
+    }
+}
+
+fn fixture() Store {
+    const dir = fs.CreateTempDirectory(scratch(), "parentald-") else {
+        panic("cannot create a scratch directory")
+    }
+    write(
+        dir + "/passwd",
+        "root:x:0:0::/root:/bin/sh\n" +
+        "nobody:x:65534:65534::/:/bin/false\n" +
+        "daemon:x:2:2::/:/bin/false\n" +
+        "parent:x:1000:1000::/home/parent:/bin/sh\n" +
+        "kid:x:1001:1001::/home/kid:/bin/sh\n" +
+        "guest:x:1002:1002::/home/guest:/bin/sh\n" +
+        "owner:x:1003:10::/home/owner:/bin/sh\n"
+    )
+    write(dir + "/group", "root:x:0:\nwheel:x:10:parent\nusers:x:100:kid,guest\n")
+    Store { Dir = dir + "/parental" Passwd = dir + "/passwd" Group = dir + "/group" }
+}
+
+fn refusedAsUser(store Store, user String) bool {
+    const result = store.Set(user, "[Apps]\n")
+    match result {
+        Ok: false
+        Err(refusal): match refusal {
+            User: true
+            _: false
+        }
+    }
+}
+
+fn refusedAsPolicy(store Store, data String) bool {
+    const result = store.Set("kid", data)
+    match result {
+        Ok: false
+        Err(refusal): match refusal {
+            Policy(detail): true
+            _: false
+        }
+    }
+}
+
+fn entries(path String) i32 {
+    const opened = fs.OpenDir(path) else {
+        return -1
+    }
+    var reader = opened
+    var count = 0
+    var more = true
+    while more {
+        const next = reader.Next() else {
+            return -1
+        }
+        match next {
+            None: {
+                more = false
+            }
+            Some(name): {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+test "root and other administrators may change a policy, nobody their own" {
+    const store = fixture()
+    expect(store.MayChange(0, "kid"))
+    expect(store.MayChange(1000, "kid"))
+    expect(store.MayChange(1003, "kid"))
+    expect(!store.MayChange(1000, "parent"))
+    expect(!store.MayChange(1001, "kid"))
+    expect(!store.MayChange(1002, "kid"))
+    expect(!store.MayChange(4242, "kid"))
+}
+
+test "a policy is stored as written and cleared without leftovers" {
+    const store = fixture()
+    const data = "[Apps]\nBlocked=org.example.Game\n\n# bedtime\n[Time]\nBedtimeStart=1260\n"
+    store.Set("kid", data) else {
+        fail("the policy was refused")
+    }
+    const stored = fs.ReadTextSync(store.Path("kid"), 1048576) else {
+        fail("the policy was not stored")
+    }
+    expect(stored == data)
+    store.Clear("kid") else {
+        fail("the policy was not cleared")
+    }
+    const exists = fs.Exists(store.Path("kid")) else {
+        fail("cannot look at the policy")
+    }
+    expect(!exists)
+    store.Clear("kid") else {
+        fail("clearing twice failed")
+    }
+    expect(entries(store.Dir) == 0)
+}
+
+test "accounts that are not regular users are refused" {
+    const store = fixture()
+    expect(refusedAsUser(store, "root"))
+    expect(refusedAsUser(store, "daemon"))
+    expect(refusedAsUser(store, "nobody"))
+    expect(refusedAsUser(store, "missing"))
+    expect(refusedAsUser(store, "../kid"))
+    expect(refusedAsUser(store, "-kid"))
+    expect(refusedAsUser(store, ""))
+}
+
+test "text that is not a policy is refused" {
+    const store = fixture()
+    expect(refusedAsPolicy(store, "[Session]\nx=1\n"))
+    expect(refusedAsPolicy(store, "[Apps\n"))
+    expect(refusedAsPolicy(store, "loose line\n"))
+    expect(refusedAsPolicy(store, "[Apps]\n=1\n"))
+}
+
+test "refusals say which line is wrong" {
+    const result = Validate("[Apps]\nok=1\n[Other]\n")
+    match result {
+        Ok: fail("accepted")
+        Err(refusal): {
+            const expected = "not a valid policy: line 3: unknown group [Other]"
+            expect(describe(refusal) == expected)
+        }
+    }
+}
+
+test "a scanner style reader does not invent a last empty line" {
+    var reader = lines("a\r\nb\n\nc")
+    expect(optionText(reader.Next()) == "a")
+    expect(optionText(reader.Next()) == "b")
+    expect(optionText(reader.Next()) == "")
+    expect(optionText(reader.Next()) == "c")
+    const end = reader.Next()
+    match end {
+        None: pass()
+        Some(extra): fail("an extra line")
+    }
+}

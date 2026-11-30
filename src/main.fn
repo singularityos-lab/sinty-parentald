@@ -1,0 +1,110 @@
+package sinty.parentald
+
+import dbus
+import linux
+import std.env
+import std.io
+import std.text
+
+fn fatal(message String) i32 {
+    discard io.WriteStderrText(message + "\n")
+    1
+}
+
+// Returns the socket of the system bus: the first `unix:path=` entry of
+// DBUS_SYSTEM_BUS_ADDRESS, or the standard location.
+fn systemBus() String {
+    const configured = env.Get("DBUS_SYSTEM_BUS_ADDRESS") else {
+        return "/var/run/dbus/system_bus_socket"
+    }
+    match configured {
+        None: "/var/run/dbus/system_bus_socket"
+        Some(address): socketPath(address)
+    }
+}
+
+fn socketPath(address String) String {
+    var entries = fields(address, 59)
+    for entry in entries {
+        const path = unixPath(entry)
+        if path != "" return path
+    }
+    "/var/run/dbus/system_bus_socket"
+}
+
+// Returns the `path=` option of one `unix:` address entry, or nothing.
+fn unixPath(entry String) String {
+    if !text.StartsWith(entry, "unix:") return ""
+    var options = fields(slice(entry, 5, text.ByteLen(entry)), 44)
+    for option in options {
+        if text.StartsWith(option, "path=") {
+            return slice(option, 5, text.ByteLen(option))
+        }
+    }
+    ""
+}
+
+// Reads the `-dir` flag in the forms `-dir X`, `--dir X` and `-dir=X`.
+fn policyDir(args [String]) String {
+    var dir = "/var/lib/singularity/parental"
+    var takeNext = false
+    for value in args {
+        if takeNext {
+            dir = text.Copy(value)
+            takeNext = false
+            continue
+        }
+        if value == "-dir" || value == "--dir" {
+            takeNext = true
+            continue
+        }
+        if text.StartsWith(value, "-dir=") {
+            dir = slice(value, 5, text.ByteLen(value))
+        }
+        if text.StartsWith(value, "--dir=") {
+            dir = slice(value, 6, text.ByteLen(value))
+        }
+    }
+    dir
+}
+
+task run($dir String) i32 {
+    const connecting = spawn dbus.Connect(systemBus())
+    const connected = $connecting.wait()
+    const connection = connected else {
+        return fatal("system bus: cannot connect")
+    }
+    const requesting = spawn dbus.RequestName($connection, busName(), dbus.DoNotQueue())
+    const outcome = $requesting.wait()
+    const dbus.Outcome { Connection Value } = outcome
+    const reply = Value else {
+        return fatal("cannot own " + busName() + ": the bus refused the request")
+    }
+    const primary = match reply {
+        PrimaryOwner: true
+        _: false
+    }
+    if !primary return fatal("cannot own " + busName() + ": the name is taken")
+    match Connection {
+        None: fatal("system bus: connection closed")
+        Some(live): {
+            const store = own Store {
+                Dir = dir
+                Passwd = "/etc/passwd"
+                Group = "/etc/group"
+            }
+            const serving = spawn Serve($live, $store)
+            const stopping = spawn linux.WaitTermination()
+            const signal = $stopping.wait()
+            discard signal
+            discard serving
+            0
+        }
+    }
+}
+
+fn main(args [String]) i32 {
+    if !linux.HoldTermination() return fatal("cannot hold the termination signals")
+    const running = spawn run(policyDir(args))
+    $running.wait()
+}

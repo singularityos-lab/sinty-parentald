@@ -1,0 +1,283 @@
+package sinty.parentald
+
+import std.format
+import std.fs
+import std.parse
+import std.text
+
+// Largest policy the daemon stores, in bytes.
+fn MaxSize() u64 {
+    65536
+}
+
+// Tells why a policy change was refused.
+enum Refusal {
+    // The target is not a regular account.
+    User
+    // The policy text is not valid; the payload says where.
+    Policy(detail String)
+    // The file system refused the change.
+    Host(detail String)
+}
+
+// Renders a refusal as the text sent back to the caller.
+fn describe(refusal Refusal) String {
+    match refusal {
+        User: "not a regular account"
+        Policy(detail): "not a valid policy: " + detail
+        Host(detail): text.Copy(detail)
+    }
+}
+
+fn nameByte(code u64) bool {
+    const letter = (code >= 97 && code <= 122) || (code >= 65 && code <= 90)
+    letter || (code >= 48 && code <= 57) || code == 95 || code == 45 || code == 46
+}
+
+// Reports whether name may be an account name used in a file name.
+fn ValidName(name String) bool {
+    const size = text.ByteLen(name)
+    if size == 0 || size > 64 return false
+    const first = byteAt(name, 0)
+    if first == 45 || first == 46 return false
+    var index u64 = 0
+    while index < size {
+        if !nameByte(byteAt(name, index)) return false
+        index += 1
+    }
+    true
+}
+
+fn knownGroup(line String) bool {
+    line == "[Apps]" || line == "[Time]" || line == "[Web]"
+}
+
+fn checkLine(line String, number u64) Result<void, Refusal> {
+    if !line || byteAt(line, 0) == 35 return .Ok
+    const where = "line " + format.U64(number)
+    if byteAt(line, 0) == 91 {
+        if knownGroup(line) return .Ok
+        return .Err(.Policy(where + ": unknown group " + line))
+    }
+    const equals = text.Find(line, "=")
+    match equals {
+        None: .Err(.Policy(where))
+        Some(index): {
+            const key = trim(slice(line, 0, index))
+            if !key return .Err(.Policy(where + ": empty key"))
+            .Ok
+        }
+    }
+}
+
+// Accepts a key file whose groups are only Apps, Time and Web.
+fn Validate(data String) Result<void, Refusal> {
+    if text.ByteLen(data) > MaxSize() {
+        return .Err(.Policy("larger than " + format.U64(MaxSize()) + " bytes"))
+    }
+    var number u64 = 0
+    var reader = lines(data)
+    for line in reader {
+        number += 1
+        checkLine(trim(line), number) else refusal {
+            return .Err(refusal)
+        }
+    }
+    .Ok
+}
+
+// One entry of an /etc/passwd style file.
+struct Account {
+    Name String
+    UID u32
+    GID u32
+}
+
+fn parseAccount(line String) Option<Account> {
+    var parts = fields(line, 58)
+    const name = parts.Next()
+    discard parts.Next()
+    const uidText = parts.Next()
+    const gidText = parts.Next()
+    match gidText {
+        None: .None
+        Some(gidValue): {
+            const gid = parse.U32(gidValue) else {
+                return .None
+            }
+            const uid = parse.U32(optionText(uidText)) else {
+                return .None
+            }
+            .Some(Account { Name = optionText(name) UID = uid GID = gid })
+        }
+    }
+}
+
+fn optionText(value Option<String>) String {
+    match value {
+        None: ""
+        Some(found): text.Copy(found)
+    }
+}
+
+fn adminGroup(name String) bool {
+    name == "wheel" || name == "sudo" || name == "admin"
+}
+
+fn lists(members String, name String) bool {
+    var parts = fields(members, 44)
+    for member in parts {
+        if trim(member) == name return true
+    }
+    false
+}
+
+fn adminLine(line String, account Account) bool {
+    var parts = fields(line, 58)
+    const group = parts.Next()
+    discard parts.Next()
+    const gidText = parts.Next()
+    const members = parts.Next()
+    match members {
+        None: false
+        Some(listed): {
+            if !adminGroup(optionText(group)) return false
+            if lists(listed, account.Name) return true
+            const gid = parse.U32(optionText(gidText)) else {
+                return false
+            }
+            gid == account.GID
+        }
+    }
+}
+
+// Picks an account by name or by numeric id.
+enum selector {
+    Named(name String)
+    Numbered(uid u32)
+}
+
+fn selects(wanted selector, account Account) bool {
+    match wanted {
+        Named(name): account.Name == name
+        Numbered(uid): account.UID == uid
+    }
+}
+
+// Where the policies and the account files live.
+struct Store {
+    Dir String
+    Passwd String
+    Group String
+
+    fn find(self, wanted selector) Option<Account> {
+        const content = fs.ReadTextSync(self.Passwd, 16777216) else {
+            return .None
+        }
+        var reader = lines(content)
+        for line in reader {
+            const parsed = parseAccount(line)
+            match parsed {
+                None: {}
+                Some(account): {
+                    if selects(wanted, account) return .Some(account)
+                }
+            }
+        }
+        .None
+    }
+
+    fn account(self, name String) Option<Account> {
+        self.find(.Named(text.Copy(name)))
+    }
+
+    fn byUID(self, uid u32) Option<Account> {
+        self.find(.Numbered(uid))
+    }
+
+    fn admin(self, account Account) bool {
+        const content = fs.ReadTextSync(self.Group, 16777216) else {
+            return false
+        }
+        var reader = lines(content)
+        for line in reader {
+            if adminLine(line, account) return true
+        }
+        false
+    }
+
+    // Tells whether the account with uid caller may change the policy of
+    // target: root always, an administrator for anyone but themselves.
+    fn MayChange(self, caller u32, target String) bool {
+        if caller == 0 return true
+        const who = self.byUID(caller)
+        match who {
+            None: false
+            Some(account): {
+                if account.Name == target return false
+                self.admin(account)
+            }
+        }
+    }
+
+    fn target(self, user String) Result<void, Refusal> {
+        if !ValidName(user) return .Err(.User)
+        const found = self.account(user)
+        match found {
+            None: .Err(.User)
+            Some(account): {
+                if account.UID < 1000 || account.UID == 65534 return .Err(.User)
+                .Ok
+            }
+        }
+    }
+
+    // Returns the file that holds the policy of user.
+    fn Path(self, user String) String {
+        self.Dir + "/" + user + ".conf"
+    }
+
+    // Validates and stores the policy of user, replacing the previous one.
+    fn Set(self, user String, data String) Result<void, Refusal> {
+        self.target(user) else refusal {
+            return .Err(refusal)
+        }
+        Validate(data) else refusal {
+            return .Err(refusal)
+        }
+        fs.CreateDirectory(self.Dir) else error {
+            return .Err(.Host("cannot create " + self.Dir + ": " + hostText(error)))
+        }
+        const path = self.Path(user)
+        fs.WriteTextAtomic(path, data, MaxSize()) else error {
+            return .Err(.Host("cannot write " + path + ": " + hostText(error)))
+        }
+        .Ok
+    }
+
+    // Removes the policy of user; a missing policy is not an error.
+    fn Clear(self, user String) Result<void, Refusal> {
+        self.target(user) else refusal {
+            return .Err(refusal)
+        }
+        const path = self.Path(user)
+        fs.RemoveFile(path) else error {
+            return match error {
+                NotFound: .Ok
+                _: .Err(.Host("cannot remove " + path + ": " + hostText(error)))
+            }
+        }
+        .Ok
+    }
+}
+
+fn hostText(error fs.HostError) String {
+    match error {
+        NotFound: "no such file or directory"
+        Permission: "permission denied"
+        NotDirectory: "not a directory"
+        IsDirectory: "is a directory"
+        TooLarge: "too large"
+        _: "input/output error"
+    }
+}

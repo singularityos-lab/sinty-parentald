@@ -33,7 +33,9 @@ or policy `dev.sinty.Parental1.Error.Invalid`.
 ## Build
 
     make build
-    make static           # stripped static binary for the image
     make test
+    make check            # format and lint
 
-Requires Go >= 1.25. The non-stdlib dependency is `github.com/godbus/dbus/v5`.
+Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
+1.0.0 and Foundation Build, which fetches the `dbus` and `linux` packages
+from the Foundation registry.

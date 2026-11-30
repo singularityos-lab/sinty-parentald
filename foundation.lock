@@ -1,0 +1,7 @@
+format foundation.lock/v1
+root sinty.parentald 1.0.0
+target linux
+package dbus 0.1.0 sha256:d4a588db9b4495b460ee837e5c09aecfd42eab4f453927000b8a888deab86cee registry foundation
+package linux 0.1.0 sha256:78696c3b83fabe94e78da71cfc2783472ef0f2a90b29718704969406a1a9d83f registry foundation
+edge sinty.parentald dbus
+edge sinty.parentald linux
