@@ -4,6 +4,7 @@ import std.format
 import std.fs
 import std.parse
 import std.text
+import texts
 
 // Largest policy the daemon stores, in bytes.
 fn MaxSize() u64 {
@@ -38,11 +39,11 @@ fn nameByte(code u64) bool {
 fn ValidName(name String) bool {
     const size = text.ByteLen(name)
     if size == 0 || size > 64 return false
-    const first = byteAt(name, 0)
+    const first = texts.ByteAt(name, 0)
     if first == 45 || first == 46 return false
     var index u64 = 0
     while index < size {
-        if !nameByte(byteAt(name, index)) return false
+        if !nameByte(texts.ByteAt(name, index)) return false
         index += 1
     }
     true
@@ -53,9 +54,9 @@ fn knownGroup(line String) bool {
 }
 
 fn checkLine(line String, number u64) Result<void, Refusal> {
-    if !line || byteAt(line, 0) == 35 return .Ok
+    if !line || texts.ByteAt(line, 0) == 35 return .Ok
     const where = "line " + format.U64(number)
-    if byteAt(line, 0) == 91 {
+    if texts.ByteAt(line, 0) == 91 {
         if knownGroup(line) return .Ok
         return .Err(.Policy(where + ": unknown group " + line))
     }
@@ -63,7 +64,7 @@ fn checkLine(line String, number u64) Result<void, Refusal> {
     match equals {
         None: .Err(.Policy(where))
         Some(index): {
-            const key = trim(slice(line, 0, index))
+            const key = texts.Trim(texts.Slice(line, 0, index))
             if !key return .Err(.Policy(where + ": empty key"))
             .Ok
         }
@@ -75,13 +76,15 @@ fn Validate(data String) Result<void, Refusal> {
     if text.ByteLen(data) > MaxSize() {
         return .Err(.Policy("larger than " + format.U64(MaxSize()) + " bytes"))
     }
+    const all = texts.Lines(data)
+    var index = 0
     var number u64 = 0
-    var reader = lines(data)
-    for line in reader {
+    while index < all.Len() {
         number += 1
-        checkLine(trim(line), number) else refusal {
+        checkLine(texts.Trim(all.At(index)), number) else refusal {
             return .Err(refusal)
         }
+        index += 1
     }
     .Ok
 }
@@ -94,30 +97,15 @@ struct Account {
 }
 
 fn parseAccount(line String) Option<Account> {
-    var parts = fields(line, 58)
-    const name = parts.Next()
-    discard parts.Next()
-    const uidText = parts.Next()
-    const gidText = parts.Next()
-    match gidText {
-        None: .None
-        Some(gidValue): {
-            const gid = parse.U32(gidValue) else {
-                return .None
-            }
-            const uid = parse.U32(optionText(uidText)) else {
-                return .None
-            }
-            .Some(Account { Name = optionText(name) UID = uid GID = gid })
-        }
+    const parts = texts.Split(texts.Trim(line), 58)
+    if parts.Len() < 4 return .None
+    const uid = parse.U32(parts.At(2)) else {
+        return .None
     }
-}
-
-fn optionText(value Option<String>) String {
-    match value {
-        None: ""
-        Some(found): text.Copy(found)
+    const gid = parse.U32(parts.At(3)) else {
+        return .None
     }
+    .Some(Account { Name = text.Copy(parts.At(0)) UID = uid GID = gid })
 }
 
 fn adminGroup(name String) bool {
@@ -125,30 +113,24 @@ fn adminGroup(name String) bool {
 }
 
 fn lists(members String, name String) bool {
-    var parts = fields(members, 44)
-    for member in parts {
-        if trim(member) == name return true
+    const parts = texts.Split(members, 44)
+    var index = 0
+    while index < parts.Len() {
+        if texts.Trim(parts.At(index)) == name return true
+        index += 1
     }
     false
 }
 
 fn adminLine(line String, account Account) bool {
-    var parts = fields(line, 58)
-    const group = parts.Next()
-    discard parts.Next()
-    const gidText = parts.Next()
-    const members = parts.Next()
-    match members {
-        None: false
-        Some(listed): {
-            if !adminGroup(optionText(group)) return false
-            if lists(listed, account.Name) return true
-            const gid = parse.U32(optionText(gidText)) else {
-                return false
-            }
-            gid == account.GID
-        }
+    const parts = texts.Split(texts.Trim(line), 58)
+    if parts.Len() < 4 return false
+    if !adminGroup(parts.At(0)) return false
+    if lists(parts.At(3), account.Name) return true
+    const gid = parse.U32(parts.At(2)) else {
+        return false
     }
+    gid == account.GID
 }
 
 // Picks an account by name or by numeric id.
@@ -174,9 +156,11 @@ struct Store {
         const content = fs.ReadTextSync(self.Passwd, 16777216) else {
             return .None
         }
-        var reader = lines(content)
-        for line in reader {
-            const parsed = parseAccount(line)
+        const all = texts.Lines(content)
+        var index = 0
+        while index < all.Len() {
+            const parsed = parseAccount(all.At(index))
+            index += 1
             match parsed {
                 None: {}
                 Some(account): {
@@ -199,9 +183,11 @@ struct Store {
         const content = fs.ReadTextSync(self.Group, 16777216) else {
             return false
         }
-        var reader = lines(content)
-        for line in reader {
-            if adminLine(line, account) return true
+        const all = texts.Lines(content)
+        var index = 0
+        while index < all.Len() {
+            if adminLine(all.At(index), account) return true
+            index += 1
         }
         false
     }

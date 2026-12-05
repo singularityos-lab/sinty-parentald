@@ -5,6 +5,7 @@ import linux
 import std.env
 import std.io
 import std.text
+import texts
 
 fn fatal(message String) i32 {
     discard io.WriteStderrText(message + "\n")
@@ -24,10 +25,12 @@ fn systemBus() String {
 }
 
 fn socketPath(address String) String {
-    var entries = fields(address, 59)
-    for entry in entries {
-        const path = unixPath(entry)
+    const entries = texts.Split(address, 59)
+    var index = 0
+    while index < entries.Len() {
+        const path = unixPath(entries.At(index))
         if path != "" return path
+        index += 1
     }
     "/var/run/dbus/system_bus_socket"
 }
@@ -35,11 +38,14 @@ fn socketPath(address String) String {
 // Returns the `path=` option of one `unix:` address entry, or nothing.
 fn unixPath(entry String) String {
     if !text.StartsWith(entry, "unix:") return ""
-    var options = fields(slice(entry, 5, text.ByteLen(entry)), 44)
-    for option in options {
+    const options = texts.Split(texts.Slice(entry, 5, text.ByteLen(entry)), 44)
+    var index = 0
+    while index < options.Len() {
+        const option = options.At(index)
         if text.StartsWith(option, "path=") {
-            return slice(option, 5, text.ByteLen(option))
+            return text.Copy(texts.Slice(option, 5, text.ByteLen(option)))
         }
+        index += 1
     }
     ""
 }
@@ -59,10 +65,10 @@ fn policyDir(args [String]) String {
             continue
         }
         if text.StartsWith(value, "-dir=") {
-            dir = slice(value, 5, text.ByteLen(value))
+            dir = texts.Slice(value, 5, text.ByteLen(value))
         }
         if text.StartsWith(value, "--dir=") {
-            dir = slice(value, 6, text.ByteLen(value))
+            dir = texts.Slice(value, 6, text.ByteLen(value))
         }
     }
     dir

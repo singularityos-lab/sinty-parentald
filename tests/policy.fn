@@ -147,15 +147,18 @@ test "refusals say which line is wrong" {
     }
 }
 
-test "a scanner style reader does not invent a last empty line" {
-    var reader = lines("a\r\nb\n\nc")
-    expect(optionText(reader.Next()) == "a")
-    expect(optionText(reader.Next()) == "b")
-    expect(optionText(reader.Next()) == "")
-    expect(optionText(reader.Next()) == "c")
-    const end = reader.Next()
-    match end {
-        None: pass()
-        Some(extra): fail("an extra line")
+test "policies and account files written with CRLF line ends are read" {
+    const store = fixture()
+    write(
+        store.Passwd,
+        "kid:x:1001:1001::/home/kid:/bin/sh\r\n" +
+        "parent:x:1000:1000::/home/parent:/bin/sh\r\n"
+    )
+    write(store.Group, "wheel:x:10:parent\r\n")
+    expect(store.MayChange(1000, "kid"))
+    const result = Validate("[Apps]\r\nBlocked=org.example.Game\r\n")
+    match result {
+        Ok: pass()
+        Err(refusal): fail(describe(refusal))
     }
 }
