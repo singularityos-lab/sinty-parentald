@@ -1,7 +1,7 @@
 # sinty-parentald
 
 Keeps the parental controls of each account in
-`/var/lib/singularity/parental/USER.conf`, the file the Singularity session
+`/var/lib/singularity/parental/USER.conf`, the file the Sinty session
 reads to block apps, enforce bedtime and filter the web. It starts on demand
 through D-Bus activation.
 
